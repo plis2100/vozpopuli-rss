@@ -1,3 +1,4 @@
+"""RSS de Vozpópuli para Feedly. Consultas limitadas y sin paralelismo."""
 from __future__ import annotations
 
 import email.utils
@@ -6,672 +7,361 @@ import json
 import os
 import re
 import tempfile
+import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
-
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlparse
-
-from bs4 import BeautifulSoup
-
+from urllib.parse import urlsplit
 
 BASE = "https://www.vozpopuli.com"
-
-SITEMAP_GENERAL = (
-    f"{BASE}/sitemaps/posts-and-categories.xml"
-)
-
-SITEMAP_NOTICIAS = (
-    f"{BASE}/sitemaps/google-news.xml"
-)
-
-SITEMAPS_ADICIONALES = [
-    f"{BASE}/indux/news-sitemap.xml",
-    f"{BASE}/indux/sitemap_google_news.xml",
-]
+SITEMAP_NOTICIAS = BASE + "/sitemaps/google-news.xml"
+SITEMAP_GENERAL = BASE + "/sitemaps/posts-and-categories.xml"
 
 SALIDA = Path("rss.xml")
 ESTADO = Path("estado.json")
-
-MAXIMO_ARTICULOS_RSS = 1500
-MAXIMO_URL_ESTADO = 30000
-MAXIMO_NUEVOS_POR_EJECUCION = 200
-TRABAJADORES = 8
-
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 Chrome/140 Safari/537.36"
-)
-
-CABECERAS = {
-    "User-Agent": USER_AGENT,
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml,"
-        "text/xml;q=0.9,*/*;q=0.8"
-    ),
-    "Accept-Language": "es-ES,es;q=0.9",
-    "Cache-Control": "no-cache",
-}
-
+MAX_ARTICULOS = 1500
+MAX_URLS_ESTADO = 30000
+MAX_ARTICULOS_POR_EJECUCION = 12
+INTERVALO_GENERAL_HORAS = 4
+PAUSA_SEGUNDOS = 3
+TIMEOUT = 30
+MAX_BYTES = 20 * 1024 * 1024
 NS = {
     "sm": "http://www.sitemaps.org/schemas/sitemap/0.9",
     "news": "http://www.google.com/schemas/sitemap-news/0.9",
     "image": "http://www.google.com/schemas/sitemap-image/1.1",
 }
+HEADERS = {
+    "User-Agent": "VozpopuliRSSReader/1.0 (personal RSS monitor)",
+    "Accept": "application/xml,text/xml,text/html;q=0.9,*/*;q=0.1",
+}
+UTC = timezone.utc
+ultima_peticion = None
 
 
-def descargar(url: str, timeout: int = 60) -> bytes:
-    peticion = urllib.request.Request(
-        url,
-        headers=CABECERAS,
-    )
-
-    with urllib.request.urlopen(
-        peticion,
-        timeout=timeout,
-    ) as respuesta:
-        contenido = respuesta.read()
-
-    if not contenido:
-        raise RuntimeError(f"Respuesta vacía: {url}")
-
-    return contenido
+class PausarConsultas(Exception):
+    def __init__(self, mensaje, hasta):
+        super().__init__(mensaje)
+        self.hasta = hasta
 
 
-def limpiar_url(url: str) -> str:
+def ahora():
+    return datetime.now(UTC)
+
+
+def fecha(valor):
+    if not valor:
+        return None
+    try:
+        resultado = datetime.fromisoformat(valor.strip().replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        try:
+            resultado = email.utils.parsedate_to_datetime(valor)
+        except (ValueError, TypeError, OverflowError):
+            return None
+    if resultado is None:
+        return None
+    return (resultado if resultado.tzinfo else resultado.replace(tzinfo=UTC)).astimezone(UTC)
+
+
+def url_limpia(url):
     return url.strip().split("#", 1)[0].split("?", 1)[0]
 
 
-def es_articulo(url: str) -> bool:
-    if not url.startswith(BASE):
-        return False
-
-    ruta = urlparse(url).path.lower()
-
-    # Los artículos de Vozpópuli terminan en .html
-    if not ruta.endswith(".html"):
-        return False
-
+def es_articulo(url):
+    partes = urlsplit(url)
+    ruta = partes.path.lower()
     exclusiones = (
-        "/tag/",
-        "/autor/",
-        "/buscar/",
-        "/servicios/",
-        "/corporativo/",
-        "/cotizaciones/",
-        "/portal-lector/",
-        "/mi-perfil/",
-        "/loteria/",
-        "/sitemaps/",
-        "/wp-admin/",
-        "/tdb_templates/",
+        "/tag/", "/autor/", "/buscar/", "/servicios/", "/corporativo/",
+        "/cotizaciones/", "/portal-lector/", "/mi-perfil/", "/loteria/",
+        "/sitemaps/", "/wp-admin/", "/tdb_templates/",
     )
-
-    return not any(
-        exclusion in ruta
-        for exclusion in exclusiones
+    return (
+        partes.scheme == "https"
+        and partes.netloc == "www.vozpopuli.com"
+        and ruta.endswith(".html")
+        and not any(x in ruta for x in exclusiones)
     )
 
 
-def leer_sitemap_general() -> set[str]:
-    urls: set[str] = set()
+class RedireccionLimitada(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # No probar dominios alternativos ni cadenas largas de redirección.
+        if urlsplit(newurl).scheme != "https" or urlsplit(newurl).netloc != "www.vozpopuli.com":
+            raise PausarConsultas("Redirección fuera del origen oficial.", ahora() + timedelta(hours=6))
+        if getattr(req, "_redirigida", False):
+            raise PausarConsultas("Más de una redirección.", ahora() + timedelta(hours=6))
+        nueva = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if nueva is not None:
+            nueva._redirigida = True
+        return nueva
 
+
+OPENER = urllib.request.build_opener(RedireccionLimitada())
+
+
+def descargar(url):
+    global ultima_peticion
+    if ultima_peticion is not None:
+        time.sleep(max(0, PAUSA_SEGUNDOS - (time.monotonic() - ultima_peticion)))
+    ultima_peticion = time.monotonic()
     try:
-        raiz = ET.fromstring(descargar(SITEMAP_GENERAL))
-    except Exception as error:
-        print(f"No se pudo leer el sitemap general: {error}")
-        return urls
+        req = urllib.request.Request(url, headers=HEADERS)
+        with OPENER.open(req, timeout=TIMEOUT) as respuesta:
+            datos = respuesta.read(MAX_BYTES + 1)
+        if not datos or len(datos) > MAX_BYTES:
+            raise PausarConsultas("Respuesta vacía o demasiado grande.", ahora() + timedelta(hours=2))
+        return datos
+    except urllib.error.HTTPError as error:
+        if error.code in (404, 410):
+            raise
+        # Ante limitación, denegación o error del servidor, parar sin reintentos.
+        horas = 24 if error.code == 403 else 6
+        hasta = ahora() + timedelta(hours=horas)
+        retry = error.headers.get("Retry-After", "") if error.headers else ""
+        if retry.isdigit():
+            hasta = max(hasta, ahora() + timedelta(seconds=int(retry)))
+        else:
+            f = fecha(retry)
+            if f:
+                hasta = max(hasta, f)
+        raise PausarConsultas(f"HTTP {error.code}: se suspenden las consultas.", hasta) from error
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise PausarConsultas(f"Fallo de conexión: {error}", ahora() + timedelta(hours=2)) from error
 
+
+def leer_sitemap(url):
+    raiz = ET.fromstring(descargar(url))
+    if raiz.tag.rsplit("}", 1)[-1] != "urlset":
+        raise ValueError("Se esperaba un sitemap de URLs.")
+    noticias = {}
     for nodo in raiz.findall("sm:url", NS):
-        url = nodo.findtext(
-            "sm:loc",
-            default="",
-            namespaces=NS,
-        )
-
-        url = limpiar_url(url)
-
-        if es_articulo(url):
-            urls.add(url)
-
-    return urls
-
-
-def leer_sitemap_noticias(url_sitemap: str) -> dict[str, dict]:
-    noticias: dict[str, dict] = {}
-
-    try:
-        raiz = ET.fromstring(descargar(url_sitemap))
-    except Exception as error:
-        print(f"No se pudo leer {url_sitemap}: {error}")
-        return noticias
-
-    for nodo in raiz.findall("sm:url", NS):
-        url = nodo.findtext(
-            "sm:loc",
-            default="",
-            namespaces=NS,
-        )
-
-        url = limpiar_url(url)
-
-        if not es_articulo(url):
+        enlace = url_limpia(nodo.findtext("sm:loc", default="", namespaces=NS))
+        if not es_articulo(enlace):
             continue
-
-        bloque_noticia = nodo.find("news:news", NS)
-
-        titulo = ""
-        fecha = ""
-
-        if bloque_noticia is not None:
-            titulo = bloque_noticia.findtext(
-                "news:title",
-                default="",
-                namespaces=NS,
-            ).strip()
-
-            fecha = bloque_noticia.findtext(
-                "news:publication_date",
-                default="",
-                namespaces=NS,
-            ).strip()
-
-        imagen = nodo.findtext(
-            "image:image/image:loc",
-            default="",
-            namespaces=NS,
-        ).strip()
-
-        noticias[url] = {
-            "url": url,
-            "titulo": titulo,
-            "fecha": fecha,
-            "imagen": imagen,
+        noticias[enlace] = {
+            "titulo": nodo.findtext("news:news/news:title", default="", namespaces=NS).strip(),
+            "fecha": nodo.findtext("news:news/news:publication_date", default="", namespaces=NS).strip(),
+            "imagen": nodo.findtext("image:image/image:loc", default="", namespaces=NS).strip(),
         }
-
     return noticias
 
 
-def leer_noticias_recientes() -> dict[str, dict]:
-    noticias: dict[str, dict] = {}
+class MetadatosHTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta = {}
+        self.titulo = ""
+        self.en_titulo = False
 
-    sitemaps = [
-        SITEMAP_NOTICIAS,
-        *SITEMAPS_ADICIONALES,
-    ]
+    def handle_starttag(self, tag, attrs):
+        atributos = dict(attrs)
+        if tag == "meta":
+            clave = atributos.get("property") or atributos.get("name") or atributos.get("itemprop")
+            contenido = atributos.get("content")
+            if clave and contenido:
+                self.meta.setdefault(clave.lower(), contenido)
+        elif tag == "title":
+            self.en_titulo = True
 
-    with ThreadPoolExecutor(
-        max_workers=len(sitemaps)
-    ) as ejecutor:
-        trabajos = {
-            ejecutor.submit(
-                leer_sitemap_noticias,
-                sitemap,
-            ): sitemap
-            for sitemap in sitemaps
-        }
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.en_titulo = False
 
-        for trabajo in as_completed(trabajos):
-            noticias.update(trabajo.result())
-
-    return noticias
-
-
-def cargar_estado() -> tuple[set[str], bool]:
-    if not ESTADO.exists():
-        return set(), True
-
-    try:
-        datos = json.loads(
-            ESTADO.read_text(encoding="utf-8")
-        )
-
-        return set(datos.get("urls_vistas", [])), False
-
-    except (json.JSONDecodeError, OSError):
-        return set(), True
+    def handle_data(self, datos):
+        if self.en_titulo:
+            self.titulo += datos
 
 
-def guardar_texto_atomico(
-    ruta: Path,
-    contenido: str,
-) -> None:
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        delete=False,
-        dir=".",
-        prefix=f"{ruta.stem}_",
-        suffix=".tmp",
-    ) as temporal:
-        temporal.write(contenido)
-        temporal_path = Path(temporal.name)
-
-    os.replace(temporal_path, ruta)
+def limpiar(texto):
+    return " ".join(html.unescape(texto or "").split())
 
 
-def guardar_estado(urls: set[str]) -> None:
-    lista = sorted(urls)[-MAXIMO_URL_ESTADO:]
-
-    datos = {
-        "ultima_actualizacion": datetime.now(
-            timezone.utc
-        ).isoformat(),
-        "urls_vistas": lista,
+def categoria(url):
+    ruta = urlsplit(url).path.lower()
+    categorias = {
+        "/economia/empresas/": "Empresas", "/economia/banca/": "Banca",
+        "/economia/energia/": "Energía", "/economia/transporte/": "Transporte",
+        "/economia/inmobiliario/": "Inmobiliario", "/economia/distribucion/": "Distribución y consumo",
+        "/economia/fiscal/": "Fiscal", "/economia/macroeconomia/": "Macroeconomía",
+        "/economia/": "Economía", "/espana/politica/": "Política",
+        "/espana/defensa/": "Defensa", "/espana/tribunales/": "Tribunales",
+        "/espana/": "España", "/internacional/": "Internacional",
+        "/opinion/": "Opinión", "/actualidad/": "Actualidad",
+        "/altavoz/": "Zona Abierta", "/medios/": "Medios y televisión",
+        "/deportes/": "Deportes", "/bienestar/": "Bienestar",
+        "/gastronomia/": "Gastronomía", "/motor/": "Motor",
+        "/sanitatem/": "Sanitatem", "/indux/": "Indux", "/dolcevita/": "DolceVita",
     }
-
-    guardar_texto_atomico(
-        ESTADO,
-        json.dumps(
-            datos,
-            ensure_ascii=False,
-            indent=2,
-        ) + "\n",
-    )
-
-
-def obtener_meta(
-    sopa: BeautifulSoup,
-    nombre: str,
-    atributo: str = "property",
-) -> str:
-    etiqueta = sopa.find(
-        "meta",
-        attrs={atributo: nombre},
-    )
-
-    if not etiqueta:
-        return ""
-
-    return etiqueta.get("content", "").strip()
-
-
-def convertir_fecha(fecha: str) -> datetime:
-    if not fecha:
-        return datetime.now(timezone.utc)
-
-    fecha = fecha.strip().replace("Z", "+00:00")
-
-    try:
-        resultado = datetime.fromisoformat(fecha)
-
-        if resultado.tzinfo is None:
-            resultado = resultado.replace(
-                tzinfo=timezone.utc
-            )
-
-        return resultado
-
-    except ValueError:
-        try:
-            resultado = email.utils.parsedate_to_datetime(fecha)
-
-            if resultado.tzinfo is None:
-                resultado = resultado.replace(
-                    tzinfo=timezone.utc
-                )
-
-            return resultado
-
-        except (TypeError, ValueError):
-            return datetime.now(timezone.utc)
-
-
-def categoria_desde_url(url: str) -> str:
-    ruta = urlparse(url).path.lower()
-
-    categorias = [
-        ("/economia/empresas/", "Empresas"),
-        ("/economia/banca/", "Banca"),
-        ("/economia/energia/", "Energía"),
-        ("/economia/transporte/", "Transporte"),
-        ("/economia/inmobiliario/", "Inmobiliario"),
-        ("/economia/distribucion/", "Distribución y consumo"),
-        ("/economia/fiscal/", "Fiscal"),
-        ("/economia/macroeconomia/", "Macroeconomía"),
-        ("/economia/", "Economía"),
-        ("/espana/politica/", "Política"),
-        ("/espana/defensa/", "Defensa"),
-        ("/espana/tribunales/", "Tribunales"),
-        ("/espana/", "España"),
-        ("/internacional/", "Internacional"),
-        ("/opinion/", "Opinión"),
-        ("/actualidad/", "Actualidad"),
-        ("/altavoz/cultura/", "Cultura"),
-        ("/altavoz/historia/", "Historia"),
-        ("/altavoz/libros/", "Libros"),
-        ("/altavoz/musica/", "Música"),
-        ("/altavoz/tecnologia/", "Tecnología"),
-        ("/altavoz/ciencia/", "Ciencia"),
-        ("/altavoz/", "Zona Abierta"),
-        ("/medios/", "Medios y televisión"),
-        ("/deportes/", "Deportes"),
-        ("/bienestar/", "Bienestar"),
-        ("/gastronomia/", "Gastronomía"),
-        ("/motor/", "Motor"),
-        ("/sanitatem/", "Sanitatem"),
-        ("/indux/", "Indux"),
-        ("/dolcevita/", "DolceVita"),
-        ("/la-voz-de-las-marcas/", "La Voz de las Marcas"),
-    ]
-
-    for patron, categoria in categorias:
+    for patron, nombre in categorias.items():
         if patron in ruta:
-            return categoria
-
-    primera_carpeta = ruta.strip("/").split("/", 1)[0]
-
-    if primera_carpeta:
-        return primera_carpeta.replace("-", " ").title()
-
-    return "Vozpópuli"
+            return nombre
+    return ruta.strip("/").split("/", 1)[0].replace("-", " ").title() or "Vozpópuli"
 
 
-def extraer_articulo(
-    url: str,
-    datos_sitemap: dict | None = None,
-) -> dict | None:
-    datos_sitemap = datos_sitemap or {}
-
-    try:
-        contenido = descargar(url, timeout=45)
-        sopa = BeautifulSoup(contenido, "html.parser")
-
-        titulo = (
-            obtener_meta(sopa, "og:title")
-            or datos_sitemap.get("titulo", "")
-        )
-
-        if not titulo and sopa.title:
-            titulo = sopa.title.get_text(
-                " ",
-                strip=True,
-            )
-
-        descripcion = (
-            obtener_meta(sopa, "description", "name")
-            or obtener_meta(sopa, "og:description")
-        )
-
-        fecha = (
-            obtener_meta(sopa, "article:published_time")
-            or obtener_meta(sopa, "datePublished")
-            or datos_sitemap.get("fecha", "")
-        )
-
-        autor = (
-            obtener_meta(sopa, "author", "name")
-            or obtener_meta(sopa, "article:author")
-        )
-
-        imagen = (
-            obtener_meta(sopa, "og:image")
-            or datos_sitemap.get("imagen", "")
-        )
-
-        titulo = html.unescape(
-            " ".join(titulo.split())
-        )
-
-        descripcion = html.unescape(
-            " ".join(descripcion.split())
-        )
-
-        if not titulo:
-            return None
-
-        return {
-            "url": url,
-            "titulo": titulo,
-            "descripcion": descripcion,
-            "fecha": convertir_fecha(fecha),
-            "categoria": categoria_desde_url(url),
-            "autor": autor,
-            "imagen": imagen,
-        }
-
-    except Exception as error:
-        print(f"No se pudo procesar {url}: {error}")
+def crear_item(url, datos):
+    parser = MetadatosHTML()
+    parser.feed(descargar(url).decode("utf-8", errors="replace"))
+    m = parser.meta
+    titulo = limpiar(m.get("og:title") or datos.get("titulo") or parser.titulo)
+    if not titulo:
         return None
-
-
-def texto_elemento(
-    elemento: ET.Element,
-    nombre: str,
-) -> str:
-    nodo = elemento.find(nombre)
-
-    if nodo is None or nodo.text is None:
-        return ""
-
-    return nodo.text.strip()
-
-
-def cargar_rss_anterior() -> dict[str, ET.Element]:
-    articulos: dict[str, ET.Element] = {}
-
-    if not SALIDA.exists():
-        return articulos
-
-    try:
-        raiz = ET.parse(SALIDA).getroot()
-        canal = raiz.find("channel")
-
-        if canal is None:
-            return articulos
-
-        for item in canal.findall("item"):
-            url = (
-                texto_elemento(item, "guid")
-                or texto_elemento(item, "link")
-            )
-
-            url = limpiar_url(url)
-
-            if url:
-                articulos[url] = item
-
-    except ET.ParseError:
-        print("El rss.xml anterior no era válido")
-
-    return articulos
-
-
-def fecha_item(item: ET.Element) -> datetime:
-    return convertir_fecha(
-        texto_elemento(item, "pubDate")
-    )
-
-
-def crear_item(datos: dict) -> ET.Element:
+    publicada = fecha(m.get("article:published_time") or m.get("datepublished") or datos.get("fecha"))
+    descripcion = limpiar(m.get("description") or m.get("og:description"))
+    autor = limpiar(m.get("author"))
+    imagen = m.get("og:image") or datos.get("imagen")
     item = ET.Element("item")
-
-    ET.SubElement(item, "title").text = datos["titulo"]
-    ET.SubElement(item, "link").text = datos["url"]
-
-    guid = ET.SubElement(
-        item,
-        "guid",
-        {"isPermaLink": "true"},
-    )
-    guid.text = datos["url"]
-
-    ET.SubElement(item, "pubDate").text = (
-        email.utils.format_datetime(datos["fecha"])
-    )
-
-    ET.SubElement(item, "category").text = (
-        datos["categoria"]
-    )
-
-    if datos.get("descripcion"):
-        ET.SubElement(item, "description").text = (
-            datos["descripcion"]
-        )
-
-    if datos.get("autor"):
-        ET.SubElement(item, "author").text = (
-            datos["autor"]
-        )
-
-    if datos.get("imagen"):
-        ET.SubElement(
-            item,
-            "enclosure",
-            {
-                "url": datos["imagen"],
-                "type": "image/jpeg",
-            },
-        )
-
+    ET.SubElement(item, "title").text = titulo
+    ET.SubElement(item, "link").text = url
+    ET.SubElement(item, "guid", {"isPermaLink": "true"}).text = url
+    if publicada:
+        ET.SubElement(item, "pubDate").text = email.utils.format_datetime(publicada)
+    ET.SubElement(item, "category").text = categoria(url)
+    if descripcion:
+        ET.SubElement(item, "description").text = descripcion
+    if autor:
+        ET.SubElement(item, "author").text = autor
+    if imagen and imagen.startswith("https://"):
+        ET.SubElement(item, "enclosure", {"url": imagen, "type": "image/jpeg"})
     return item
 
 
-def crear_rss(
-    articulos: dict[str, ET.Element],
-) -> ET.ElementTree:
-    ordenados = sorted(
-        articulos.values(),
-        key=fecha_item,
-        reverse=True,
-    )[:MAXIMO_ARTICULOS_RSS]
+def leer_rss():
+    if not SALIDA.exists():
+        return {}
+    raiz = ET.parse(SALIDA).getroot()
+    return {
+        url_limpia(item.findtext("link") or item.findtext("guid") or ""): item
+        for item in raiz.findall("./channel/item")
+        if item.findtext("link") or item.findtext("guid")
+    }
 
+
+def leer_estado():
+    if ESTADO.exists():
+        # Ante corrupción, fallar sin reiniciar todo el rastreo.
+        return json.loads(ESTADO.read_text(encoding="utf-8"))
+    return {}
+
+
+def guardar_atomico(ruta, contenido):
+    with tempfile.NamedTemporaryFile(dir=ruta.parent, delete=False) as tmp:
+        tmp.write(contenido)
+        temporal = tmp.name
+    os.replace(temporal, ruta)
+
+
+def guardar_rss(articulos):
     rss = ET.Element("rss", {"version": "2.0"})
     canal = ET.SubElement(rss, "channel")
-
-    ET.SubElement(canal, "title").text = (
-        "Vozpópuli — Todas las publicaciones"
+    for nombre, valor in {
+        "title": "Vozpópuli — Todas las publicaciones",
+        "link": BASE,
+        "description": "Todas las noticias públicas de Vozpópuli, incluidas Economía y Empresas.",
+        "language": "es-ES",
+        "lastBuildDate": email.utils.format_datetime(ahora()),
+    }.items():
+        ET.SubElement(canal, nombre).text = valor
+    ordenados = sorted(
+        articulos.values(),
+        key=lambda item: fecha(item.findtext("pubDate")) or datetime.min.replace(tzinfo=UTC),
+        reverse=True,
     )
+    canal.extend(ordenados[:MAX_ARTICULOS])
+    ET.indent(rss, space="  ")
+    guardar_atomico(SALIDA, ET.tostring(rss, encoding="utf-8", xml_declaration=True))
 
-    ET.SubElement(canal, "link").text = BASE
 
-    ET.SubElement(canal, "description").text = (
-        "Todas las noticias públicas de Vozpópuli, "
-        "incluidas Economía y Empresas."
-    )
+def main():
+    estado = leer_estado()
+    articulos = leer_rss()
+    pausa = fecha(estado.get("pausa_hasta"))
+    if pausa and ahora() < pausa:
+        print(f"Origen en pausa hasta {pausa.isoformat()}; no se realizan consultas.")
+        return
 
-    ET.SubElement(canal, "language").text = "es-ES"
+    vistas = dict.fromkeys(estado.get("urls_vistas", []))
+    pendientes = estado.get("pendientes", {})
+    pendientes = {
+        url: datos for url, datos in pendientes.items()
+        if es_articulo(url) and url not in articulos
+    }
+    primera = not ESTADO.exists()
+    ultimo_general = fecha(estado.get("ultimo_sitemap_general"))
+    cambios = 0
 
-    ET.SubElement(canal, "lastBuildDate").text = (
-        email.utils.format_datetime(
-            datetime.now(timezone.utc)
+    try:
+        recientes = leer_sitemap(SITEMAP_NOTICIAS)
+        # Los pendientes anteriores conservan prioridad; las nuevas noticias
+        # se incorporan ordenadas por fecha, sin descargar artículos ya guardados.
+        recientes_ordenadas = sorted(
+            recientes.items(),
+            key=lambda par: fecha(par[1].get("fecha")) or datetime.min.replace(tzinfo=UTC),
+            reverse=True,
         )
-    )
+        for url, datos in recientes_ordenadas:
+            if url not in articulos and url not in vistas:
+                pendientes.setdefault(url, datos)
+            if url in pendientes:
+                pendientes[url].update({k: v for k, v in datos.items() if v})
 
-    for item in ordenados:
-        canal.append(item)
+        if not ultimo_general or ahora() - ultimo_general >= timedelta(hours=INTERVALO_GENERAL_HORAS):
+            try:
+                general = leer_sitemap(SITEMAP_GENERAL)
+            except (ET.ParseError, ValueError, urllib.error.HTTPError) as error:
+                # Si el sitemap general cambia o desaparece, el de noticias
+                # puede seguir funcionando. No probar direcciones adicionales.
+                print(f"Sitemap general no disponible: {error}")
+            else:
+                anteriores = set(estado.get("urls_sitemap_general", vistas))
+                for url, datos in general.items():
+                    if not primera and url not in anteriores and url not in vistas and url not in articulos:
+                        pendientes.setdefault(url, recientes.get(url, datos))
+                    vistas.setdefault(url, None)
+                estado["urls_sitemap_general"] = list(general)
+            estado["ultimo_sitemap_general"] = ahora().isoformat()
 
-    return ET.ElementTree(rss)
+        for url in recientes:
+            vistas.setdefault(url, None)
 
+        # Sin hilos ni reintentos. Las pendientes sobrantes se guardan.
+        for url, datos in list(pendientes.items())[:MAX_ARTICULOS_POR_EJECUCION]:
+            try:
+                item = crear_item(url, datos)
+            except urllib.error.HTTPError as error:
+                if error.code in (404, 410):
+                    print(f"Artículo no disponible: HTTP {error.code}")
+                    pendientes.pop(url, None)
+                    continue
+                raise
+            if item is not None:
+                articulos[url] = item
+                cambios += 1
+            else:
+                print("Artículo sin título válido; se descarta.")
+            pendientes.pop(url, None)
 
-def guardar_xml_atomico(arbol: ET.ElementTree) -> None:
-    ET.indent(arbol, space="  ")
-
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        delete=False,
-        dir=".",
-        prefix="rss_",
-        suffix=".xml",
-    ) as temporal:
-        temporal_path = Path(temporal.name)
-
-        arbol.write(
-            temporal,
-            encoding="utf-8",
-            xml_declaration=True,
-        )
-
-    os.replace(temporal_path, SALIDA)
-
-
-def main() -> None:
-    noticias_recientes = leer_noticias_recientes()
-    urls_generales = leer_sitemap_general()
-
-    urls_vistas, primera_ejecucion = cargar_estado()
-    articulos = cargar_rss_anterior()
-
-    if primera_ejecucion:
-        # Registra el sitemap completo, pero no llena Feedly
-        # con miles de artículos antiguos.
-        candidatos = set(noticias_recientes)
-
-        print(
-            "Primera ejecución: se añadirán "
-            f"{len(candidatos)} noticias recientes"
-        )
+    except PausarConsultas as error:
+        estado["pausa_hasta"] = error.hasta.isoformat()
+        print(f"{error} Próxima consulta: {error.hasta.isoformat()}")
+    except (ET.ParseError, ValueError, urllib.error.HTTPError) as error:
+        estado["pausa_hasta"] = (ahora() + timedelta(hours=4)).isoformat()
+        print(f"Sitemap no disponible o inválido: {error}. Se conserva el historial.")
     else:
-        nuevas = urls_generales - urls_vistas
+        estado.pop("pausa_hasta", None)
 
-        candidatos = set(noticias_recientes) | nuevas
-
-        nuevas_empresas = [
-            url
-            for url in nuevas
-            if "/economia/empresas/" in url.lower()
-        ]
-
-        print(f"Nuevos artículos detectados: {len(nuevas)}")
-        print(
-            "Nuevos artículos de empresas: "
-            f"{len(nuevas_empresas)}"
-        )
-
-    pendientes = [
-        url
-        for url in candidatos
-        if url not in articulos
-    ]
-
-    pendientes = pendientes[:MAXIMO_NUEVOS_POR_EJECUCION]
-
-    resultados: list[dict] = []
-
-    with ThreadPoolExecutor(
-        max_workers=TRABAJADORES
-    ) as ejecutor:
-        trabajos = {
-            ejecutor.submit(
-                extraer_articulo,
-                url,
-                noticias_recientes.get(url),
-            ): url
-            for url in pendientes
-        }
-
-        for trabajo in as_completed(trabajos):
-            resultado = trabajo.result()
-
-            if resultado:
-                resultados.append(resultado)
-
-    for resultado in resultados:
-        articulos[resultado["url"]] = crear_item(resultado)
-
-    guardar_xml_atomico(crear_rss(articulos))
-
-    urls_vistas.update(urls_generales)
-    urls_vistas.update(noticias_recientes)
-    guardar_estado(urls_vistas)
-
-    empresas_anadidas = sum(
-        1
-        for resultado in resultados
-        if resultado["categoria"] == "Empresas"
-    )
-
-    print(
-        f"RSS actualizado: {len(articulos)} publicaciones"
-    )
-    print(
-        f"Nuevas añadidas: {len(resultados)}"
-    )
-    print(
-        f"De empresas añadidas: {empresas_anadidas}"
-    )
+    # Guardar el XML antes del estado para no dar por incorporada una noticia
+    # cuya escritura haya fallado. Nunca sustituirlo por un feed vacío.
+    if articulos and (cambios or not SALIDA.exists()):
+        guardar_rss(articulos)
+    estado["urls_vistas"] = list(vistas)[-MAX_URLS_ESTADO:]
+    estado["pendientes"] = pendientes
+    estado["ultima_actualizacion"] = ahora().isoformat()
+    guardar_atomico(ESTADO, (json.dumps(estado, ensure_ascii=False, indent=2) + "\n").encode())
+    print(f"Nuevas noticias: {cambios}; pendientes: {len(pendientes)}")
 
 
 if __name__ == "__main__":
